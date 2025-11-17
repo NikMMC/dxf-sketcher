@@ -1,0 +1,827 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>DXF Sketcher v6.5 — Triangle Midpoint Snap</title>
+<style>
+:root{
+  --bg-dark:#181a1c; --bg-light:#fafafa;
+  --grid-dark:#222;  --grid-light:#ddd;
+  --grid-dark-major:#333; --grid-light-major:#aaa;
+  --line-dark:#00ff66; --line-light:#000;
+  --circle-dark:#ff6600; --circle-light:#444;
+  --snap:#00ffff; --dim-dark:#ffff00; --dim-light:#222;
+  --guide:#5bc0de; --cross:#66a3ff;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{
+  margin:0; overflow:hidden; background:var(--bg-dark); color:#e0e0e0;
+  font-family:Segoe UI, Roboto, Arial, sans-serif;
+}
+#toolbar{
+  position:fixed; top:0; left:0; right:0; z-index:1000;
+  display:flex; flex-wrap:wrap; gap:10px; align-items:center;
+  padding:8px 12px; background:linear-gradient(90deg,#2a2a2a,#202224);
+  border-bottom:1px solid #333; box-shadow:0 2px 6px rgba(0,0,0,.4);
+}
+#toolbar button{
+  padding:6px 12px; border:none; border-radius:6px; background:#303236; color:#e8e8e8;
+  cursor:pointer; transition:.15s;
+}
+#toolbar button:hover{background:#3e4044; transform:translateY(-1px)}
+#toolbar button:active{background:#505356}
+#toolbar button.active{background:#0077ff}
+#canvas{
+  position:fixed; top:52px; left:0; right:0; bottom:0; z-index:1;
+  display:block; margin:0; border:none; cursor:crosshair;
+  background:radial-gradient(circle at center, #101010 0%, #000 100%);
+}
+#coords{
+  position:fixed; bottom:8px; left:10px; z-index:5;
+  background:rgba(40,40,40,.7); color:#bbb; border-radius:4px;
+  font-size:13px; padding:4px 8px; box-shadow:0 0 4px rgba(0,0,0,.5);
+}
+#watermark{
+  position:fixed; bottom:8px; right:10px; z-index:5; user-select:none; pointer-events:none;
+  text-align:right; line-height:1.1;
+}
+#watermark .label{font-size:12px; color:rgba(255,255,255,.6)}
+#watermark .name{
+  font-size:20px; font-weight:700;
+  background:linear-gradient(90deg,#ff4500,#ff6600);
+  -webkit-background-clip:text; -webkit-text-fill-color:transparent;
+}
+</style>
+</head>
+<body>
+  <div id="toolbar" role="toolbar" aria-label="DXF Tools">
+    <button id="tool-line"   type="button" title="Line (L)">Line</button>
+    <button id="tool-circle" type="button" title="Circle (C)">Circle</button>
+    <button id="btn-trim"    type="button" title="Trim (T)">Trim: Off</button>
+    <button id="btn-undo"    type="button" title="Undo (Ctrl+Z)">Undo</button>
+    <button id="btn-clear"   type="button" title="Clear">Clear</button>
+    <button id="btn-cont"    type="button" title="Continuous line">Continuous: Off</button>
+    <button id="btn-ortho"   type="button" title="Ortho (F8)">Ortho: Off</button>
+    <button id="btn-drag"    type="button" title="Drag endpoints/centers">Drag: Off</button>
+    <button id="btn-modify"  type="button" title="Modify size/length/diameter">Modify Size</button>
+    <button id="btn-theme"   type="button" title="Light/Dark">Light/Dark</button>
+    <button id="btn-export"  type="button" title="Export DXF">Export DXF</button>
+  </div>
+
+  <canvas id="canvas"></canvas>
+  <div id="coords">Tool: Line | X 0.0 mm | Y 0.0 mm</div>
+  <div id="watermark">
+    <div class="label">Created by</div>
+    <div class="name">N!K Cuenca</div>
+  </div>
+
+<script>
+(() => {
+  // DOM
+  const canvas = document.getElementById('canvas');
+  const ctx    = canvas.getContext('2d');
+  const coords = document.getElementById('coords');
+  const toolbar= document.getElementById('toolbar');
+
+  // Buttons
+  const btnLine   = document.getElementById('tool-line');
+  const btnCircle = document.getElementById('tool-circle');
+  const btnTrim   = document.getElementById('btn-trim');
+  const btnUndo   = document.getElementById('btn-undo');
+  const btnClear  = document.getElementById('btn-clear');
+  const btnCont   = document.getElementById('btn-cont');
+  const btnOrtho  = document.getElementById('btn-ortho');
+  const btnDrag   = document.getElementById('btn-drag');
+  const btnModify = document.getElementById('btn-modify');
+  const btnTheme  = document.getElementById('btn-theme');
+  const btnExport = document.getElementById('btn-export');
+
+  // CSS vars
+  const css = getComputedStyle(document.documentElement);
+  const v = n => css.getPropertyValue(n).trim();
+
+  // State
+  let theme='dark', tool='line', cont=false, ortho=false;
+  let dragMode=false, modifyMode=false, trimMode=false;
+  let drawing=false, start={x:0,y:0}, preview=null, activeSnap=null;
+  const shapes=[];   // LINE / CIRCLE / ARC
+  const nodes=[];    // endpoints / centers / intersections
+  const view={x:0,y:0, scale:1};
+  let isPanning=false, panStart={x:0,y:0}, viewStart={x:0,y:0};
+  let needsRedraw=false;
+
+  // Midpoint-based circle center capture
+  const midCenter = { haveX:false, haveY:false, x:null, y:null };
+  let centerFromMid=false;
+
+  // HUD cursor world position
+  let mouseW = {x:0,y:0};
+
+  function requestRedraw(){ if(!needsRedraw){ needsRedraw = true; requestAnimationFrame(()=>{ needsRedraw=false; redraw(); }); } }
+
+  // Math utils
+  const TAU = Math.PI*2;
+  const dist = (a,b)=>Math.hypot(a.x-b.x, a.y-b.y);
+  const toScreen = (x,y)=>({ x:view.x + x*view.scale, y: canvas.height - (y*view.scale + view.y) });
+  const toWorld  = (sx,sy)=>({ x:(sx - view.x)/view.scale, y: ((canvas.height - sy) - view.y)/view.scale });
+  const clamp01 = t => Math.max(0, Math.min(1, t));
+  const angNorm = a => (a%(TAU) + TAU)%(TAU);
+  const withinArc = (ang, a0, a1) => {
+    ang=angNorm(ang); a0=angNorm(a0); a1=angNorm(a1);
+    if(a0===a1) return true;
+    if(a0<a1) return ang>=a0 && ang<=a1;
+    return ang>=a0 || ang<=a1;
+  };
+  const arcLen = (a0,a1,r) => { a0=angNorm(a0); a1=angNorm(a1); let d=a1-a0; if(d<0) d+=TAU; return d*r; };
+
+  function lineLineIntersection(a,b,c,d){
+    const r={x:b.x-a.x, y:b.y-a.y}, s={x:d.x-c.x, y:d.y-c.y};
+    const rxs = r.x*s.y - r.y*s.x; const EPS=1e-9;
+    if(Math.abs(rxs)<EPS) return null;
+    const t = ((c.x-a.x)*s.y - (c.y-a.y)*s.x) / rxs;
+    const u = ((c.x-a.x)*r.y - (c.y-a.y)*r.x) / rxs;
+    if(t<-EPS||t>1+EPS||u<-EPS||u>1+EPS) return null;
+    return {x:a.x + t*r.x, y:a.y + t*r.y, t, u};
+  }
+  function lineCircleIntersections(a,b,cx,cy,r){
+    const dx=b.x-a.x, dy=b.y-a.y;
+    const fx=a.x - cx, fy=a.y - cy;
+    const A = dx*dx + dy*dy;
+    const B = 2*(fx*dx + fy*dy);
+    const C = fx*fx + fy*fy - r*r;
+    const EPS=1e-9;
+    const disc=B*B - 4*A*C;
+    if(disc < -EPS) return [];
+    if(Math.abs(disc) <= EPS){
+      const t = clamp01(-B/(2*A));
+      return (t>=0 && t<=1) ? [{x:a.x+dx*t, y:a.y+dy*t, t}] : [];
+    }
+    const s = Math.sqrt(Math.max(0,disc));
+    const t1 = clamp01((-B - s)/(2*A));
+    const t2 = clamp01((-B + s)/(2*A));
+    const pts=[];
+    if(t1>=0&&t1<=1) pts.push({x:a.x+dx*t1, y:a.y+dy*t1, t:t1});
+    if(t2>=0&&t2<=1) pts.push({x:a.x+dx*t2, y:a.y+dy*t2, t:t2});
+    return pts;
+  }
+  function circleCircleIntersections(c1x,c1y,r1, c2x,c2y,r2){
+    const dx=c2x-c1x, dy=c2y-c1y;
+    const d=Math.hypot(dx,dy); const EPS=1e-9;
+    if(d<EPS) return [];
+    if(d > r1+r2+EPS) return [];
+    if(d < Math.abs(r1-r2)-EPS) return [];
+    const a = (r1*r1 - r2*r2 + d*d)/(2*d);
+    const h2 = r1*r1 - a*a; if(h2 < -EPS) return [];
+    const xm = c1x + a*dx/d, ym = c1y + a*dy/d;
+    if(h2 <= EPS) return [{x:xm, y:ym}];
+    const h = Math.sqrt(h2);
+    const rx = -dy*(h/d), ry = dx*(h/d);
+    return [{x:xm+rx, y:ym+ry}, {x:xm-rx, y:ym-ry}];
+  }
+
+  // Nodes / Snapping
+  function getOrAddNode(x,y, tolPx=6){
+    const tol=tolPx/view.scale;
+    for(const n of nodes){ if(dist({x,y},n)<=tol) return n; }
+    const n={x,y}; nodes.push(n); return n;
+  }
+  function lineOrientation(line){
+    const dx = line.n2.x - line.n1.x, dy = line.n2.y - line.n1.y;
+    return (Math.abs(dx) >= Math.abs(dy)) ? 'H' : 'V';
+  }
+  function findSnap(x,y){
+    const tol=10/view.scale; let best=null, bestD=Infinity;
+    // Node snaps (endpoints/centers/intersections stored earlier)
+    for(const n of nodes){
+      const d=dist({x,y},n);
+      if(d<tol && d<bestD){ best={x:n.x,y:n.y,kind:'NODE'}; bestD=d; }
+    }
+    // Midpoint + Near
+    for(const s of shapes){
+      if(s.type==='LINE'){
+        const mid={x:(s.n1.x+s.n2.x)/2, y:(s.n1.y+s.n2.y)/2};
+        let d=dist({x,y},mid);
+        if(d<tol && d<bestD){
+          best={x:mid.x,y:mid.y,kind:'MID', line:s, orient:lineOrientation(s)};
+          bestD=d;
+        }
+        const A=s.n1,B=s.n2, abx=B.x-A.x, aby=B.y-A.y;
+        const ab2=abx*abx+aby*aby; if(ab2>1e-12){
+          let t=((x-A.x)*abx + (y-A.y)*aby)/ab2; t=clamp01(t);
+          const q={x:A.x+abx*t, y:A.y+aby*t};
+          d=dist({x,y},q);
+          if(d<tol && d<bestD){ best={x:q.x,y:q.y,kind:'NEAR'}; bestD=d; }
+        }
+      }
+    }
+    return best;
+  }
+
+  // Shapes
+  const makeLine = (n1,n2)=>({type:'LINE', n1, n2});
+  const makeCircle = (cx,cy,r)=>({type:'CIRCLE', cx, cy, r});
+  const makeArc = (cx,cy,r,a0,a1)=>({type:'ARC', cx, cy, r, a0:angNorm(a0), a1:angNorm(a1)});
+
+  function splitLineAtTs(line, tList){
+    const a=line.n1, b=line.n2;
+    const ab={x:b.x-a.x, y:b.y-a.y};
+    const ts=[0, ...tList.filter(t=>t>1e-9 && t<1-1e-9).sort((x,y)=>x-y), 1];
+    const segs=[];
+    for(let i=0;i<ts.length-1;i++){
+      const t0=ts[i], t1=ts[i+1];
+      const p0 = (t0===0) ? a : getOrAddNode(a.x+ab.x*t0, a.y+ab.y*t0);
+      const p1 = (t1===1) ? b : getOrAddNode(a.x+ab.x*t1, a.y+ab.y*t1);
+      if(dist(p0,p1)>1e-9) segs.push(makeLine(p0,p1));
+    }
+    return segs;
+  }
+
+  // Auto-join
+  function autoJoinNewLine(newLine){
+    const tCuts=[];
+    for(const s of shapes){
+      if(s===newLine) continue;
+      if(s.type==='LINE'){
+        const I=lineLineIntersection(newLine.n1,newLine.n2, s.n1,s.n2);
+        if(I && I.t>1e-9 && I.t<1-1e-9) tCuts.push(I.t);
+      }else if(s.type==='CIRCLE'){
+        const pts=lineCircleIntersections(newLine.n1,newLine.n2, s.cx,s.cy,s.r);
+        for(const P of pts){ if(P.t>1e-9 && P.t<1-1e-9) tCuts.push(P.t); }
+      }else if(s.type==='ARC'){
+        const pts=lineCircleIntersections(newLine.n1,newLine.n2, s.cx,s.cy,s.r);
+        for(const P of pts){
+          const ang = Math.atan2(P.y - s.cy, P.x - s.cx);
+          if(withinArc(ang, s.a0, s.a1) && P.t>1e-9 && P.t<1-1e-9) tCuts.push(P.t);
+        }
+      }
+    }
+    tCuts.sort((a,b)=>a-b);
+    const idx = shapes.indexOf(newLine);
+    if(idx>=0){
+      const segs = splitLineAtTs(newLine, tCuts);
+      shapes.splice(idx,1, ...segs);
+    }
+  }
+  function autoJoinExistingLinesWithNewCircle(circle){
+    for(let i=shapes.length-1;i>=0;i--){
+      const s=shapes[i];
+      if(s.type!=='LINE') continue;
+      const pts=lineCircleIntersections(s.n1,s.n2, circle.cx,circle.cy,circle.r);
+      if(pts.length){
+        const ts=pts.map(p=>p.t).sort((a,b)=>a-b);
+        const segs=splitLineAtTs(s, ts);
+        shapes.splice(i,1, ...segs);
+      }
+    }
+  }
+
+  // Hit tests
+  function findLineHit(x,y){
+    const tolWorld = 12/view.scale; let best=null, bestD=Infinity;
+    for(const s of shapes){
+      if(s.type!=='LINE') continue;
+      const A=s.n1,B=s.n2, abx=B.x-A.x, aby=B.y-A.y;
+      const ab2=abx*abx+aby*aby; if(ab2<1e-12) continue;
+      let t=((x-A.x)*abx + (y-A.y)*aby)/ab2; t=clamp01(t);
+      const Q={x:A.x+abx*t, y:A.y+aby*t}; const d=dist({x,y},Q);
+      if(d<=tolWorld && d<bestD){ best={ s, tClick:t }; bestD=d; }
+    }
+    return best;
+  }
+  function findCirclePeripheryHit(x,y){
+    const tolWorld = 12/view.scale;
+    let best=null, bestD=Infinity;
+    for(const s of shapes){
+      if(s.type==='CIRCLE'){
+        const d = Math.abs(Math.hypot(x-s.cx, y-s.cy) - s.r);
+        if(d<=tolWorld && d<bestD){
+          const ang = Math.atan2(y - s.cy, x - s.cx);
+          best={ shape:s, ang:angNorm(ang) }; bestD=d;
+        }
+      }else if(s.type==='ARC'){
+        const d = Math.abs(Math.hypot(x-s.cx, y-s.cy) - s.r);
+        if(d<=tolWorld){
+          const ang = angNorm(Math.atan2(y - s.cy, x - s.cx));
+          if(withinArc(ang, s.a0, s.a1) && d<bestD){ best={ shape:s, ang }; bestD=d; }
+        }
+      }
+    }
+    return best;
+  }
+
+  // Trim
+  function pruneUnusedNodes(){
+    const used = new Set();
+    for(const s of shapes){
+      if(s.type==='LINE'){ used.add(s.n1); used.add(s.n2); }
+      else {
+        const node = nodes.find(n=>Math.abs(n.x-(s.cx||0))<1e-9 && Math.abs(n.y-(s.cy||0))<1e-9);
+        if(node) used.add(node);
+      }
+    }
+    for(let i=nodes.length-1;i>=0;i--){ if(!used.has(nodes[i])) nodes.splice(i,1); }
+  }
+  function trimLineAt(wx, wy){
+    const hit = findLineHit(wx, wy); if(!hit) return;
+    const L = hit.s, a=L.n1, b=L.n2, tClick=hit.tClick;
+    const tCuts=[];
+    for(const s of shapes){
+      if(s===L) continue;
+      if(s.type==='LINE'){
+        const I=lineLineIntersection(a,b, s.n1,s.n2);
+        if(I && I.t>1e-9 && I.t<1-1e-9) tCuts.push(I.t);
+      }else if(s.type==='CIRCLE'){
+        const pts=lineCircleIntersections(a,b, s.cx,s.cy,s.r);
+        for(const P of pts){ if(P.t>1e-9 && P.t<1-1e-9) tCuts.push(P.t); }
+      }else if(s.type==='ARC'){
+        const pts=lineCircleIntersections(a,b, s.cx,s.cy,s.r);
+        for(const P of pts){ const ang = Math.atan2(P.y - s.cy, P.x - s.cx);
+          if(withinArc(ang, s.a0, s.a1) && P.t>1e-9 && P.t<1-1e-9) tCuts.push(P.t); }
+      }
+    }
+    tCuts.push(0,1); tCuts.sort((x,y)=>x-y);
+    let prev=0, next=1;
+    for(let i=0;i<tCuts.length-1;i++){ if(tCuts[i] <= tClick && tClick <= tCuts[i+1]){ prev=tCuts[i]; next=tCuts[i+1]; break; } }
+    const idx = shapes.indexOf(L); if(idx<0) return;
+    shapes.splice(idx,1);
+    const ab={x:b.x-a.x, y:b.y-a.y};
+    function nodeAtT(t){ return (t===0)?a:(t===1)?b:getOrAddNode(a.x+ab.x*t, a.y+ab.y*t); }
+    if(prev>0){ const p0=nodeAtT(0), p1=nodeAtT(prev); if(dist(p0,p1)>1e-9) shapes.push(makeLine(p0,p1)); }
+    if(next<1){ const p0=nodeAtT(next), p1=nodeAtT(1); if(dist(p0,p1)>1e-9) shapes.push(makeLine(p0,p1)); }
+    pruneUnusedNodes(); requestRedraw();
+  }
+  function trimCircleOrArcAt(wx, wy){
+    const hit = findCirclePeripheryHit(wx, wy); if(!hit) return;
+    const S = hit.shape; const cx=S.cx, cy=S.cy; const clickAng = hit.ang;
+    let angCuts=[];
+    if(S.type==='CIRCLE' || S.type==='ARC'){
+      for(const sh of shapes){
+        if(sh===S) continue;
+        if(sh.type==='LINE'){
+          const pts = lineCircleIntersections(sh.n1, sh.n2, cx, cy, S.r);
+          for(const P of pts){ const a = angNorm(Math.atan2(P.y - cy, P.x - cx));
+            if(S.type==='CIRCLE' || (S.type==='ARC' && withinArc(a, S.a0, S.a1))) angCuts.push(a);
+          }
+        }else if(sh.type==='CIRCLE'){
+          const pts = circleCircleIntersections(cx,cy,S.r, sh.cx,sh.cy,sh.r);
+          for(const P of pts){ const a = angNorm(Math.atan2(P.y - cy, P.x - cx));
+            if(S.type==='CIRCLE' || (S.type==='ARC' && withinArc(a, S.a0, S.a1))) angCuts.push(a);
+          }
+        }else if(sh.type==='ARC'){
+          const pts = circleCircleIntersections(cx,cy,S.r, sh.cx,sh.cy,sh.r);
+          for(const P of pts){ const a = angNorm(Math.atan2(P.y - cy, P.x - cx));
+            if(withinArc(a, sh.a0, sh.a1) && (S.type==='CIRCLE' || withinArc(a, S.a0, S.a1))) angCuts.push(a);
+          }
+        }
+      }
+    }
+    if(S.type==='ARC'){ angCuts.push(S.a0, S.a1); }
+    if(angCuts.length===0){ const idx=shapes.indexOf(S); if(idx>=0) shapes.splice(idx,1); requestRedraw(); return; }
+    angCuts = angCuts.map(a=>angNorm(a)).sort((a,b)=>a-b);
+    function prevNextAround(ang, list){
+      let i=0; while(i<list.length && list[i] <= ang) i++;
+      const prev=(i===0)? list[list.length-1] : list[i-1];
+      const next=(i===list.length)? list[0] : list[i];
+      return {prev, next};
+    }
+    const {prev, next} = prevNextAround(clickAng, angCuts);
+    const idx = shapes.indexOf(S); if(idx<0) return;
+    shapes.splice(idx,1);
+    if(S.type==='CIRCLE'){
+      if(Math.abs(angNorm(prev-next)) > 1e-6) shapes.push(makeArc(cx,cy,S.r, next, prev));
+    }else{
+      const a0=S.a0, a1=S.a1;
+      const keep1 = withinArc(prev, a0, a1) ? makeArc(cx,cy,S.r, a0, prev) : null;
+      const keep2 = withinArc(next, a0, a1) ? makeArc(cx,cy,S.r, next, a1) : null;
+      if(keep1 && Math.abs(arcLen(keep1.a0, keep1.a1, S.r))>1e-6) shapes.push(keep1);
+      if(keep2 && Math.abs(arcLen(keep2.a0, keep2.a1, S.r))>1e-6) shapes.push(keep2);
+    }
+    requestRedraw();
+  }
+
+  // Interaction helpers
+  function setToolMode(t){
+    tool=t; [btnLine,btnCircle].forEach(b=>b.classList.remove('active'));
+    (t==='line'?btnLine:btnCircle).classList.add('active');
+    drawing=false; preview=null; updateHUD(mouseW.x,mouseW.y); requestRedraw();
+    if(t!=='circle'){ midCenter.haveX=false; midCenter.haveY=false; centerFromMid=false; }
+  }
+  function updateHUD(x=0,y=0){
+    const midInfo = (tool==='circle' && (midCenter.haveX || midCenter.haveY))
+      ? ` | MidCenter: ${midCenter.haveX?'X✓':'X…'} ${midCenter.haveY?'Y✓':'Y…'}`
+      : '';
+    const modes=[`Tool: ${tool[0].toUpperCase()+tool.slice(1)}`, trimMode?'TRIM':'', dragMode?'DRAG':'', modifyMode?'MODIFY':'', ortho?'ORTHO':''].filter(Boolean).join(' | ');
+    coords.textContent = `${modes || 'Ready'}${midInfo} | X ${x.toFixed(1)} mm | Y ${y.toFixed(1)} mm`;
+  }
+  function resizeCanvas(){
+    const topH = Math.ceil(toolbar.getBoundingClientRect().height || 52);
+    canvas.style.top = topH + 'px';
+    const w=innerWidth, h=Math.max(50, innerHeight - topH);
+    if(canvas.width!==w)  canvas.width = w;
+    if(canvas.height!==h) canvas.height = h;
+    requestRedraw();
+  }
+  addEventListener('resize', resizeCanvas, {passive:true});
+
+  function findEndpointOrCenterHit(x,y){
+    const tol=10/view.scale;
+    for(const s of shapes){
+      if(s.type==='LINE'){
+        if(dist({x,y}, s.n1)<=tol) return {node:s.n1};
+        if(dist({x,y}, s.n2)<=tol) return {node:s.n2};
+      }else if(s.type==='CIRCLE' || s.type==='ARC'){
+        const cen={x:s.cx,y:s.cy};
+        if(dist({x,y}, cen)<=tol) return {node:getOrAddNode(cen.x,cen.y)};
+      }
+    }
+    return null;
+  }
+  function findOtherNodeConnectedTo(node){
+    for(const s of shapes){ if(s.type==='LINE'){ if(s.n1===node) return s.n2; if(s.n2===node) return s.n1; } }
+    return null;
+  }
+  function moveNode(node,x,y,merge=true){
+    node.x=x; node.y=y;
+    if(merge){
+      const tol=5/view.scale;
+      for(const n of nodes){
+        if(n!==node && dist(n,node)<=tol){
+          for(const s of shapes){
+            if(s.type==='LINE'){ if(s.n1===node) s.n1=n; if(s.n2===node) s.n2=n; }
+            else if(s.type==='CIRCLE' || s.type==='ARC'){
+              if(Math.abs(s.cx-node.x)<1e-9 && Math.abs(s.cy-node.y)<1e-9){ s.cx=n.x; s.cy=n.y; }
+            }
+          }
+          nodes.splice(nodes.indexOf(node),1);
+          break;
+        }
+      }
+    }
+  }
+
+  // Mouse handling
+  let draggingNode=null;
+
+  canvas.addEventListener('mousedown', (e)=>{
+    if(e.button===1){ isPanning=true; panStart={x:e.clientX,y:e.clientY}; viewStart={...view}; return; }
+    if(e.button!==0) return;
+    const w = toWorld(e.offsetX, e.offsetY);
+
+    if(trimMode){
+      const hitLine = findLineHit(w.x, w.y);
+      if(hitLine) { trimLineAt(w.x, w.y); return; }
+      trimCircleOrArcAt(w.x, w.y);
+      return;
+    }
+
+    if(dragMode){
+      const hit=findEndpointOrCenterHit(w.x,w.y);
+      if(hit){ draggingNode=hit.node; return; }
+    }
+
+    if(modifyMode){
+      const hitLine=findLineHit(w.x,w.y);
+      const hitCirc=findCirclePeripheryHit(w.x,w.y);
+      if(hitLine){
+        const L = hitLine.s;
+        const newLenStr=prompt("New length (mm):", Math.round(dist(L.n1,L.n2)).toString());
+        if(newLenStr!==null){
+          const newLen=parseFloat(newLenStr);
+          if(newLen>0){
+            const d1=dist({x:w.x,y:w.y}, L.n1), d2=dist({x:w.x,y:w.y}, L.n2);
+            const anchor=(d1>d2)?L.n1:L.n2, mover=(anchor===L.n1)?L.n2:L.n1;
+            const dir={x:mover.x-anchor.x, y:mover.y-anchor.y}; const L0=Math.hypot(dir.x,dir.y)||1;
+            let ux=dir.x/L0, uy=dir.y/L0;
+            if(ortho){ if(Math.abs(ux)>Math.abs(uy)){ uy=0; ux=Math.sign(ux||1);} else {ux=0; uy=Math.sign(uy||1);} }
+            moveNode(mover, anchor.x+ux*newLen, anchor.y+uy*newLen, true);
+            requestRedraw();
+          }
+        }
+        return;
+      } else if(hitCirc){
+        const S = hitCirc.shape;
+        const currDia = (S.r*2).toFixed(0);
+        const newDiaStr = prompt("New diameter (mm):", currDia);
+        if(newDiaStr!==null){
+          const newDia = parseFloat(newDiaStr);
+          if(newDia>0){ S.r = newDia/2; requestRedraw(); }
+        }
+        return;
+      }
+    }
+
+    // Circle: capture mid–mid center
+    if(tool==='circle'){
+      if(activeSnap && activeSnap.kind==='MID' && activeSnap.line){
+        if(activeSnap.orient==='H'){ midCenter.x = activeSnap.x; midCenter.haveX = true; }
+        else { midCenter.y = activeSnap.y; midCenter.haveY = true; }
+        if(midCenter.haveX && midCenter.haveY){
+          start = {x: midCenter.x, y: midCenter.y};
+          centerFromMid = true; drawing = false; preview = null;
+        }
+        updateHUD(w.x,w.y);
+        requestRedraw();
+        return;
+      }
+    }
+
+    // Begin/finish drawing
+    if(!drawing){
+      activeSnap=findSnap(w.x,w.y);
+      start = activeSnap ? {x:activeSnap.x,y:activeSnap.y} : {x:w.x,y:w.y};
+      drawing=true; preview=null; requestRedraw();
+    }else{
+      let ex=w.x, ey=w.y;
+      activeSnap=findSnap(w.x,w.y); if(activeSnap){ ex=activeSnap.x; ey=activeSnap.y; }
+      if(tool!=='circle' && ortho){
+        const dx=Math.abs(ex-start.x), dy=Math.abs(ey-start.y); if(dx>dy) ey=start.y; else ex=start.x;
+      }
+      if(tool==='line'){
+        const n1=getOrAddNode(start.x,start.y);
+        const n2=getOrAddNode(ex,ey);
+        const newLine = makeLine(n1,n2);
+        shapes.push(newLine);
+        autoJoinNewLine(newLine);
+        if(cont){ start={x:ex,y:ey}; drawing=true; preview=null; requestRedraw(); return; }
+      }else if(tool==='circle'){
+        const r=Math.hypot(ex-start.x, ey-start.y);
+        const C=makeCircle(start.x, start.y, r);
+        shapes.push(C);
+        autoJoinExistingLinesWithNewCircle(C);
+        getOrAddNode(start.x,start.y); // center as snap node
+        midCenter.haveX=false; midCenter.haveY=false; centerFromMid=false;
+      }
+      drawing=false; preview=null; requestRedraw();
+    }
+  });
+
+  canvas.addEventListener('mousemove', (e)=>{
+    if(isPanning){
+      view.x = viewStart.x + (e.clientX - panStart.x);
+      view.y = viewStart.y + (e.clientY - panStart.y);
+      coords.textContent='PAN'; requestRedraw(); return;
+    }
+    const w=toWorld(e.offsetX,e.offsetY);
+    mouseW = w;
+
+    if(dragMode && draggingNode){
+      let nx=w.x, ny=w.y;
+      activeSnap=findSnap(nx,ny); if(activeSnap){ nx=activeSnap.x; ny=activeSnap.y; }
+      if(ortho){
+        const other=findOtherNodeConnectedTo(draggingNode);
+        if(other){ const dx=Math.abs(nx-other.x), dy=Math.abs(ny-other.y); if(dx>dy) ny=other.y; else nx=other.x; }
+      }
+      moveNode(draggingNode, nx, ny, true); requestRedraw(); return;
+    }
+
+    activeSnap=findSnap(w.x,w.y);
+
+    if(tool==='circle' && centerFromMid && !drawing){
+      preview = {tool:'circle', start:{x:midCenter.x, y:midCenter.y}, end:{x:w.x, y:w.y}};
+      updateHUD(w.x,w.y); requestRedraw(); return;
+    }
+
+    let ex=w.x, ey=w.y; if(activeSnap){ ex=activeSnap.x; ey=activeSnap.y; }
+    if(drawing){
+      if(tool!=='circle' && ortho){
+        const dx=Math.abs(ex-start.x), dy=Math.abs(ey-start.y); if(dx>dy) ey=start.y; else ex=start.x;
+      }
+      preview={tool, start:{...start}, end:{x:ex,y:ey}};
+    }
+    updateHUD(w.x,w.y); requestRedraw();
+  });
+
+  addEventListener('mouseup', (e)=>{
+    if(e.button===1 && isPanning){ isPanning=false; updateHUD(mouseW.x,mouseW.y); }
+    if(dragMode && draggingNode){ draggingNode=null; }
+  });
+
+  canvas.addEventListener('wheel', (e)=>{
+    e.preventDefault();
+    const sf=1.1, mouse={x:e.offsetX,y:e.offsetY}, before=toWorld(mouse.x,mouse.y);
+    view.scale *= (e.deltaY<0)?sf:1/sf;
+    view.x += (mouse.x - (before.x*view.scale + view.x));
+    view.y += ((canvas.height - mouse.y) - (before.y*view.scale + view.y));
+    requestRedraw();
+  }, {passive:false});
+
+  // Drawing
+  function drawGrid(){
+    const minor=100, major=1000;
+    const L=-view.x/view.scale, B=-view.y/view.scale, R=L+canvas.width/view.scale, T=B+canvas.height/view.scale;
+    ctx.save(); ctx.clearRect(0,0,canvas.width,canvas.height); ctx.lineWidth=1;
+    ctx.strokeStyle = (theme==='light')? v('--grid-light'):v('--grid-dark');
+    for(let x=Math.floor(L/minor)*minor; x<R; x+=minor){ const s=toScreen(x,0); ctx.beginPath(); ctx.moveTo(s.x,0); ctx.lineTo(s.x,canvas.height); ctx.stroke(); }
+    for(let y=Math.floor(B/minor)*minor; y<T; y+=minor){ const s=toScreen(0,y); ctx.beginPath(); ctx.moveTo(0,s.y); ctx.lineTo(canvas.width,s.y); ctx.stroke(); }
+    ctx.strokeStyle = (theme==='light')? v('--grid-light-major'):v('--grid-dark-major');
+    for(let x=Math.floor(L/major)*major; x<R; x+=major){ const s=toScreen(x,0); ctx.beginPath(); ctx.moveTo(s.x,0); ctx.lineTo(s.x,canvas.height); ctx.stroke(); }
+    for(let y=Math.floor(B/major)*major; y<T; y+=major){ const s=toScreen(0,y); ctx.beginPath(); ctx.moveTo(0,s.y); ctx.lineTo(canvas.width,s.y); ctx.stroke(); }
+    ctx.restore();
+  }
+  function drawShapes(){
+    for(const s of shapes){
+      if(s.type==='LINE'){
+        const p1=toScreen(s.n1.x,s.n1.y), p2=toScreen(s.n2.x,s.n2.y);
+        ctx.strokeStyle=(theme==='light')? v('--line-light'):v('--line-dark'); ctx.lineWidth=1;
+        ctx.beginPath(); ctx.moveTo(p1.x,p1.y); ctx.lineTo(p2.x,p2.y); ctx.stroke();
+        drawDimNumber(s.n1.x,s.n1.y,s.n2.x,s.n2.y);
+      }else if(s.type==='CIRCLE'){
+        const c=toScreen(s.cx,s.cy);
+        ctx.strokeStyle=(theme==='light')? v('--circle-light'):v('--circle-dark'); ctx.lineWidth=1;
+        ctx.beginPath(); ctx.arc(c.x,c.y, s.r*view.scale, 0, TAU); ctx.stroke();
+        drawCircleDim(s.cx,s.cy,s.r);
+      }else if(s.type==='ARC'){
+        const c=toScreen(s.cx,s.cy);
+        ctx.strokeStyle=(theme==='light')? v('--circle-light'):v('--circle-dark'); ctx.lineWidth=1;
+        ctx.beginPath(); ctx.arc(c.x,c.y, s.r*view.scale, -s.a0, -s.a1, true); ctx.stroke();
+        drawArcDim(s);
+      }
+    }
+  }
+  function drawPreview(){
+    if(!preview) return;
+    ctx.save(); ctx.setLineDash([6,3]); ctx.strokeStyle='rgba(0,255,255,.8)';
+    if(preview.tool==='line'){
+      const a=toScreen(preview.start.x,preview.start.y), b=toScreen(preview.end.x,preview.end.y);
+      ctx.beginPath(); ctx.moveTo(a.x,a.y); ctx.lineTo(b.x,b.y); ctx.stroke();
+      drawDimNumber(preview.start.x,preview.start.y,preview.end.x,preview.end.y);
+    }else if(preview.tool==='circle'){
+      const c=toScreen(preview.start.x,preview.start.y);
+      const r=Math.hypot(preview.end.x-preview.start.x, preview.end.y-preview.start.y)*view.scale;
+      ctx.beginPath(); ctx.arc(c.x,c.y,r,0,TAU); ctx.stroke();
+      const dmm=2*Math.hypot(preview.end.x-preview.start.x, preview.end.y-preview.start.y);
+      const fontPx=Math.max(12, 12/Math.sqrt(view.scale));
+      ctx.setLineDash([]); ctx.fillStyle=(theme==='light')? v('--dim-light'):v('--dim-dark');
+      ctx.font=fontPx+'px Segoe UI'; ctx.textAlign='center'; ctx.fillText('Ø '+dmm.toFixed(0)+' mm', c.x, c.y-r-8);
+    }
+    ctx.restore();
+  }
+  function drawDimNumber(x1,y1,x2,y2){
+    const s1=toScreen(x1,y1), s2=toScreen(x2,y2);
+    const dx=s2.x-s1.x, dy=s2.y-s1.y, lenPx=Math.hypot(dx,dy); if(lenPx<2) return;
+    const mmLen=Math.hypot(x2-x1,y2-y1); const fontPx=Math.max(12, 12/Math.sqrt(view.scale));
+    const midx=(s1.x+s2.x)/2, midy=(s1.y+s2.y)/2, nx=-dy/lenPx, ny=dx/lenPx, off=12;
+    ctx.save(); ctx.fillStyle=(theme==='light')? v('--dim-light'):v('--dim-dark');
+    ctx.font=fontPx+'px Segoe UI'; ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillText(mmLen.toFixed(0)+' mm', midx+nx*off, midy+ny*off); ctx.restore();
+  }
+  function drawCircleDim(cx,cy,r){
+    const c=toScreen(cx,cy), rPx=r*view.scale, dmm=(2*r).toFixed(0), fontPx=Math.max(12, 12/Math.sqrt(view.scale));
+    ctx.save(); ctx.fillStyle=(theme==='light')? v('--dim-light'):v('--dim-dark');
+    ctx.font=fontPx+'px Segoe UI'; ctx.textAlign='center'; ctx.textBaseline='bottom';
+    ctx.fillText('Ø '+dmm+' mm', c.x, c.y - rPx - 8); ctx.restore();
+  }
+  function drawArcDim(arc){
+    const midAng = angNorm((arc.a0 + ((arc.a1-arc.a0+TAU)%TAU)/2));
+    const p = { x: arc.cx + arc.r*Math.cos(midAng), y: arc.cy + arc.r*Math.sin(midAng) };
+    const sp = toScreen(p.x,p.y);
+    const len = arcLen(arc.a0, arc.a1, arc.r);
+    const fontPx=Math.max(12, 12/Math.sqrt(view.scale));
+    ctx.save(); ctx.fillStyle=(theme==='light')? v('--dim-light'):v('--dim-dark');
+    ctx.font=fontPx+'px Segoe UI'; ctx.textAlign='center'; ctx.textBaseline='bottom';
+    ctx.fillText((len).toFixed(0)+' mm arc', sp.x, sp.y - 8); ctx.restore();
+  }
+
+  // Snap indicator — triangle for MID
+  function drawSnapIndicator(){
+    if(!activeSnap) return;
+    const s=toScreen(activeSnap.x,activeSnap.y);
+    const base = Math.max(7, 9/Math.sqrt(view.scale)); // size in px
+    ctx.save();
+    ctx.lineWidth = 2;
+    if(activeSnap.kind==='NODE'){
+      ctx.strokeStyle = v('--snap');
+      ctx.beginPath(); ctx.arc(s.x, s.y, base, 0, TAU); ctx.stroke();
+    } else if(activeSnap.kind==='MID'){
+      ctx.strokeStyle = v('--snap');
+      // Equilateral triangle centered at (s.x, s.y)
+      // Pointing up by default; rotate 90° for horizontal lines to visually differ if you want
+      const rot = 0; // could set rot = (activeSnap.orient==='H') ? Math.PI/2 : 0;
+      const r = base;
+      // triangle vertices on circle at 0°, 120°, 240° + rot
+      const p = (ang)=>({x:s.x + r*Math.cos(ang+rot), y:s.y + r*Math.sin(ang+rot)});
+      const p1=p(-Math.PI/2), p2=p( -Math.PI/2 + 2*Math.PI/3 ), p3=p( -Math.PI/2 + 4*Math.PI/3 );
+      ctx.beginPath();
+      ctx.moveTo(p1.x,p1.y); ctx.lineTo(p2.x,p2.y); ctx.lineTo(p3.x,p3.y); ctx.closePath();
+      ctx.stroke();
+    } else if(activeSnap.kind==='NEAR'){
+      ctx.strokeStyle = v('--guide');
+      ctx.setLineDash([4,3]);
+      ctx.beginPath(); ctx.arc(s.x, s.y, base, 0, TAU); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    ctx.restore();
+  }
+
+  function drawMidCenterGuides(){
+    if(!(tool==='circle' && (midCenter.haveX || midCenter.haveY))) return;
+    ctx.save();
+    ctx.setLineDash([4,4]);
+    ctx.strokeStyle = v('--guide');
+    ctx.lineWidth = 1;
+    if(midCenter.haveX){
+      const sx = toScreen(midCenter.x, 0).x;
+      ctx.beginPath(); ctx.moveTo(sx, 0); ctx.lineTo(sx, canvas.height); ctx.stroke();
+    }
+    if(midCenter.haveY){
+      const sy = toScreen(0, midCenter.y).y;
+      ctx.beginPath(); ctx.moveTo(0, sy); ctx.lineTo(canvas.width, sy); ctx.stroke();
+    }
+    if(midCenter.haveX && midCenter.haveY){
+      const c = toScreen(midCenter.x, midCenter.y);
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      ctx.moveTo(c.x-8, c.y); ctx.lineTo(c.x+8, c.y);
+      ctx.moveTo(c.x, c.y-8); ctx.lineTo(c.x, c.y+8);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+  function drawCrosshair(){
+    const s=toScreen(mouseW.x, mouseW.y);
+    ctx.save();
+    ctx.strokeStyle = v('--cross');
+    ctx.globalAlpha = 0.35;
+    ctx.lineWidth = 1;
+    ctx.setLineDash([2,3]);
+    ctx.beginPath(); ctx.moveTo(s.x,0); ctx.lineTo(s.x,canvas.height); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(0,s.y); ctx.lineTo(canvas.width,s.y); ctx.stroke();
+    ctx.setLineDash([]); ctx.globalAlpha = 1;
+    ctx.restore();
+  }
+  function redraw(){ drawGrid(); drawShapes(); drawPreview(); drawMidCenterGuides(); drawSnapIndicator(); drawCrosshair(); }
+
+  // Export DXF
+  function exportDXF(){
+    if(shapes.length===0){ alert('Nothing to export.'); return; }
+    let minX=Infinity,maxX=-Infinity,minY=Infinity,maxY=-Infinity;
+    function extPt(x,y){ minX=Math.min(minX,x); maxX=Math.max(maxX,x); minY=Math.min(minY,y); maxY=Math.max(maxY,y); }
+    for(const s of shapes){
+      if(s.type==='LINE'){ extPt(s.n1.x,s.n1.y); extPt(s.n2.x,s.n2.y); }
+      else { extPt(s.cx-s.r, s.cy-s.r); extPt(s.cx+s.r, s.cy+s.r); }
+    }
+    const width=(maxY-minY).toFixed(0), length=(maxX-minX).toFixed(0);
+    const job=prompt('Enter Job Number:',''); if(!job) return;
+    const thick=prompt('Enter Plate Thickness (mm):',''); if(!thick) return;
+    const filename=`${job} PL ${thick} x ${width} x ${length}.dxf`;
+    let dxf="0\nSECTION\n2\nENTITIES\n";
+    for(const s of shapes){
+      if(s.type==='LINE'){
+        dxf+=`0\nLINE\n8\nCUT\n10\n${s.n1.x}\n20\n${s.n1.y}\n11\n${s.n2.x}\n21\n${s.n2.y}\n`;
+      }else if(s.type==='CIRCLE'){
+        dxf+=`0\nCIRCLE\n8\nCUT\n10\n${s.cx}\n20\n${s.cy}\n30\n0.0\n40\n${s.r}\n`;
+      }else if(s.type==='ARC'){
+        const a0deg = (s.a0*180/Math.PI);
+        const a1deg = (s.a1*180/Math.PI);
+        dxf+=`0\nARC\n8\nCUT\n10\n${s.cx}\n20\n${s.cy}\n30\n0.0\n40\n${s.r}\n50\n${a0deg}\n51\n${a1deg}\n`;
+      }
+    }
+    dxf+="0\nENDSEC\n0\nEOF\n";
+    const blob=new Blob([dxf],{type:"application/dxf"});
+    const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download=filename; a.click();
+  }
+
+  // Buttons
+  btnLine  .addEventListener('click', ()=>{ trimMode=false; btnTrim.classList.remove('active'); btnTrim.textContent='Trim: Off'; setToolMode('line'); canvas.style.cursor='crosshair'; });
+  btnCircle.addEventListener('click', ()=>{ trimMode=false; btnTrim.classList.remove('active'); btnTrim.textContent='Trim: Off'; setToolMode('circle'); canvas.style.cursor='crosshair'; });
+  btnTrim  .addEventListener('click', ()=>{
+    trimMode = !trimMode;
+    if(trimMode){ dragMode=false; modifyMode=false; btnDrag.classList.remove('active'); btnModify.classList.remove('active'); canvas.style.cursor='pointer'; }
+    else { canvas.style.cursor='crosshair'; }
+    btnTrim.classList.toggle('active', trimMode);
+    btnTrim.textContent = 'Trim: ' + (trimMode?'On':'Off');
+    updateHUD(mouseW.x,mouseW.y);
+  });
+  btnUndo  .addEventListener('click', ()=>{ shapes.pop(); requestRedraw(); });
+  btnClear .addEventListener('click', ()=>{ shapes.length=0; nodes.length=0; midCenter.haveX=false; midCenter.haveY=false; centerFromMid=false; requestRedraw(); });
+  btnCont  .addEventListener('click', ()=>{ cont=!cont; btnCont.textContent='Continuous: '+(cont?'On':'Off'); btnCont.classList.toggle('active',cont); });
+  btnOrtho .addEventListener('click', ()=>{ ortho=!ortho; btnOrtho.textContent='Ortho: '+(ortho?'On':'Off'); btnOrtho.classList.toggle('active',ortho); updateHUD(mouseW.x,mouseW.y); });
+  btnDrag  .addEventListener('click', ()=>{ dragMode=!dragMode; if(dragMode){ modifyMode=false; trimMode=false; btnModify.classList.remove('active'); btnTrim.classList.remove('active'); btnTrim.textContent='Trim: Off'; canvas.style.cursor='crosshair'; } btnDrag.textContent='Drag: '+(dragMode?'On':'Off'); btnDrag.classList.toggle('active',dragMode); updateHUD(mouseW.x,mouseW.y); });
+  btnModify.addEventListener('click', ()=>{ modifyMode=!modifyMode; if(modifyMode){ dragMode=false; trimMode=false; btnDrag.classList.remove('active'); btnTrim.classList.remove('active'); btnTrim.textContent='Trim: Off'; canvas.style.cursor='crosshair'; } btnModify.classList.toggle('active',modifyMode); updateHUD(mouseW.x,mouseW.y); });
+  btnTheme .addEventListener('click', ()=>{ theme=(theme==='dark')?'light':'dark'; document.body.style.background=(theme==='light')?v('--bg-light'):v('--bg-dark'); requestRedraw(); });
+  btnExport.addEventListener('click', exportDXF);
+
+  // Shortcuts
+  addEventListener('keydown', (e)=>{
+    if(e.key==='l'||e.key==='L') btnLine.click();
+    if(e.key==='c'||e.key==='C') btnCircle.click();
+    if(e.key==='t'||e.key==='T') btnTrim.click();
+    if(e.key==='F8'){ e.preventDefault(); btnOrtho.click(); }
+    if((e.ctrlKey||e.metaKey) && e.key.toLowerCase()==='z'){ e.preventDefault(); btnUndo.click(); }
+  });
+
+  // Init
+  function init(){
+    setToolMode('line');
+    document.body.style.background = v('--bg-dark');
+    resizeCanvas();
+    requestRedraw();
+    setTimeout(resizeCanvas, 0);
+  }
+  init();
+})();
+</script>
+</body>
+</html>
